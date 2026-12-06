@@ -20,7 +20,7 @@ Habitcoin’s incentive model, driven by data validation, participation rewards,
 | Project | Technology Stack | Architecture & Overview | Repository Link |
 | :--- | :---: | :--- | :---: |
 | **BioBlock** | ![Solidity](https://img.shields.io/badge/Solidity-363636?style=flat-square&logo=solidity&logoColor=white) ![EVM](https://img.shields.io/badge/Ethereum_EVM-3C3C3D?style=flat-square&logo=ethereum&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-2B7489?style=flat-square&logo=typescript&logoColor=white) | Decentralized Privacy-Preserving Health Data Registry & Smart Contract Verification Engine | [**healthyinc/bio-block**](https://github.com/healthyinc/bio-block) |
-| **WATER** | WATER: Workflow Allocation Towards Edge Resources | [**healthyinc/WATER**](https://github.com/healthyinc/WATER)) |
+
 ---
 
 ## Scientific R&D & Subsidiary Division: Healthy Research Labs
