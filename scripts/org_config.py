@@ -33,6 +33,8 @@ CORE_COLLABORATORS = [
 ]
 AUTO_INCLUDE_ALL_ORG_MEMBERS = False
 PRIVATE_ONLY_ACTIVE_CONTRIBUTORS = True
+PRIVATE_ONLY_TELEMETRY = True
+STABLE_BRANCH_NAMES = ("main", "master", "dev", "develop")
 
 BADGE_LIBRARY = {
     "solana": "![Solana](https://img.shields.io/badge/Solana_SVM-14F195?style=flat-square&logo=solana&logoColor=black)",
