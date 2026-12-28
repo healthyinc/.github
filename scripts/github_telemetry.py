@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Resilient GitHub Application Programming Interface (API) telemetry engine.
 
-Queries organization-scoped repository metrics from default branches (main) via
-paginated Graph Query Language (GraphQL) requests with adaptive batch halving and
-exponential backoff, paired with Representational State Transfer (REST) API calls
-for organization membership and 52-week commit participation history.
+Queries organization-scoped private repository metrics across stable branches (`main`,
+`master`, `dev`, `develop`) via paginated Graph Query Language (GraphQL) requests with
+adaptive batch halving and exponential backoff, paired with Representational State
+Transfer (REST) API calls for organization membership, deduplicated secondary stable-branch
+deltas, and 52-week commit participation history.
 """
 
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from branch_telemetry import collect_unique_secondary_telemetry
 
 DEFAULT_GRAPHQL_PAGE_SIZE = 15
 MAX_RETRIES = 4
@@ -20,6 +28,7 @@ BASE_BACKOFF_SECONDS = 2.0
 PARTICIPATION_WARMUP_SECONDS = 3.0
 HTTP_TIMEOUT_SECONDS = 25
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+DEFAULT_STABLE_BRANCHES = ("main", "master", "dev", "develop")
 
 GRAPHQL_QUERY = """
 query($login: String!, $pageSize: Int!, $cursor: String, $since: GitTimestamp) {
@@ -35,8 +44,10 @@ query($login: String!, $pageSize: Int!, $cursor: String, $since: GitTimestamp) {
           edges { size node { name } }
         }
         defaultBranchRef {
+          name
           target {
             ... on Commit {
+              oid
               historyAllTime: history { totalCount }
               history30Days: history(first: 100, since: $since) {
                 totalCount
@@ -45,6 +56,10 @@ query($login: String!, $pageSize: Int!, $cursor: String, $since: GitTimestamp) {
             }
           }
         }
+        refMain: ref(qualifiedName: "refs/heads/main") { name target { oid } }
+        refMaster: ref(qualifiedName: "refs/heads/master") { name target { oid } }
+        refDev: ref(qualifiedName: "refs/heads/dev") { name target { oid } }
+        refDevelop: ref(qualifiedName: "refs/heads/develop") { name target { oid } }
       }
     }
   }
@@ -160,8 +175,16 @@ def classify_repository(name, description, topics, languages, domains, default_d
     return default_domain if scores[best_domain] == 0 else best_domain
 
 
+def _record_authorized_login(login, authorized_map, active_devs):
+    """Adds a non-bot GitHub login to active_devs if authorized in the organization."""
+    if not login or "bot" in login.lower() or login == "github-actions":
+        return
+    if not authorized_map or login.lower() in authorized_map:
+        active_devs.add(authorized_map.get(login.lower(), login))
+
+
 def fetch_weekly_activity(token, org_name, repo_names, sleep_fn=time.sleep):
-    """Aggregates 52-week commit counts across repositories, warming HTTP 202 caches."""
+    """Aggregates 52-week default-branch commit counts across repositories, warming HTTP 202 caches."""
     weekly_activity = [0] * 52
     pending_repos = list(repo_names)
 
@@ -187,10 +210,15 @@ def fetch_weekly_activity(token, org_name, repo_names, sleep_fn=time.sleep):
     return weekly_activity
 
 
-def fetch_live_stats(token, config, sleep_fn=time.sleep):
-    """Collects validated organization-wide telemetry across all default branches."""
+def fetch_live_stats(token, config, sleep_fn=time.sleep, now_utc=None):
+    """Collects validated organization-wide telemetry across private stable branches."""
     org_name = config.ORG_NAME
-    since_iso = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+    since_30d_dt = now_dt - timedelta(days=30)
+    since_iso = since_30d_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    private_only = bool(getattr(config, "PRIVATE_ONLY_TELEMETRY", True))
+    stable_branches = tuple(getattr(config, "STABLE_BRANCH_NAMES", DEFAULT_STABLE_BRANCHES))
 
     _, org_info = fetch_rest_json(token, f"orgs/{org_name}", sleep_fn=sleep_fn)
     org_info = org_info if isinstance(org_info, dict) else {}
@@ -211,9 +239,14 @@ def fetch_live_stats(token, config, sleep_fn=time.sleep):
     domain_commits_30_days = {name: 0 for name in domain_names}
     languages_size = {}
     active_devs = set()
-    repo_names = []
+    all_repo_names = []
+    counted_repo_names = []
+    secondary_weekly_delta = [0] * 52
     total_commits_lifetime = 0
     total_commits_30_days = 0
+
+    def _rest_with_sleep(tok, ep):
+        return fetch_rest_json(tok, ep, sleep_fn=sleep_fn)
 
     cursor = None
     has_next_page = True
@@ -226,8 +259,12 @@ def fetch_live_stats(token, config, sleep_fn=time.sleep):
         repo_block = result["data"]["organization"]["repositories"]
         for node in repo_block["nodes"]:
             r_name = node["name"]
-            repo_names.append(r_name)
+            all_repo_names.append(r_name)
+            is_private = bool(node.get("isPrivate", False))
+            if private_only and not is_private:
+                continue
 
+            counted_repo_names.append(r_name)
             repo_langs = []
             for edge in (node.get("languages") or {}).get("edges", []):
                 lang = edge["node"]["name"]
@@ -241,43 +278,53 @@ def fetch_live_stats(token, config, sleep_fn=time.sleep):
 
             target = (node.get("defaultBranchRef") or {}).get("target") or {}
             c_life = (target.get("historyAllTime") or {}).get("totalCount", 0)
-            total_commits_lifetime += c_life
-            domain_commits_lifetime[domain] += c_life
-
             hist_30 = target.get("history30Days") or {}
             c_30 = hist_30.get("totalCount", 0)
-            total_commits_30_days += c_30
-            domain_commits_30_days[domain] += c_30
 
-            is_private = bool(node.get("isPrivate", False))
+            sec_delta = collect_unique_secondary_telemetry(
+                token, org_name, node, stable_branches, since_30d_dt, now_dt, _rest_with_sleep
+            )
+            repo_life = c_life + sec_delta["lifetime_commits"]
+            repo_30 = c_30 + sec_delta["commits_30_days"]
+
+            total_commits_lifetime += repo_life
+            domain_commits_lifetime[domain] += repo_life
+            total_commits_30_days += repo_30
+            domain_commits_30_days[domain] += repo_30
+
+            for idx, w_val in enumerate(sec_delta["weekly_commits"]):
+                secondary_weekly_delta[idx] += w_val
+
             include_authors = is_private or not getattr(config, "PRIVATE_ONLY_ACTIVE_CONTRIBUTORS", True)
             if include_authors:
                 for commit in hist_30.get("nodes", []):
                     login = ((commit.get("author") or {}).get("user") or {}).get("login")
-                    if not login or "bot" in login.lower() or login == "github-actions":
-                        continue
-                    if not authorized_map or login.lower() in authorized_map:
-                        active_devs.add(authorized_map.get(login.lower(), login))
+                    _record_authorized_login(login, authorized_map, active_devs)
+                for login in sec_delta["author_logins_30_days"]:
+                    _record_authorized_login(login, authorized_map, active_devs)
 
         has_next_page = repo_block["pageInfo"]["hasNextPage"]
         cursor = repo_block["pageInfo"]["endCursor"]
 
-    if private_repos > 0 and len(repo_names) <= public_repos:
-        print(f"ERROR: Token only returned {len(repo_names)} repos despite {private_repos} private repos.", file=sys.stderr)
+    if private_repos > 0 and len(all_repo_names) <= public_repos:
+        print(f"ERROR: Token only returned {len(all_repo_names)} repos despite {private_repos} private repos.", file=sys.stderr)
         return None
 
     min_required = max(1, expected_total // 2) if expected_total > 0 else 1
-    if total_commits_lifetime == 0 or len(repo_names) < min_required:
-        print(f"ERROR: Telemetry incomplete ({len(repo_names)} repos, {total_commits_lifetime} commits).", file=sys.stderr)
+    if total_commits_lifetime == 0 or len(all_repo_names) < min_required:
+        print(f"ERROR: Telemetry incomplete ({len(all_repo_names)} repos, {total_commits_lifetime} commits).", file=sys.stderr)
         return None
 
-    weekly_activity = fetch_weekly_activity(token, org_name, repo_names, sleep_fn=sleep_fn)
-    display_total = expected_total if expected_total >= len(repo_names) else len(repo_names)
+    weekly_activity = fetch_weekly_activity(token, org_name, counted_repo_names, sleep_fn=sleep_fn)
+    for idx in range(52):
+        weekly_activity[idx] += secondary_weekly_delta[idx]
+
+    display_total = expected_total if expected_total >= len(all_repo_names) else len(all_repo_names)
 
     return {
         "total_repos": display_total,
         "private_repos": private_repos,
-        "public_repos": public_repos if expected_total > 0 else len(repo_names),
+        "public_repos": public_repos if expected_total > 0 else len(all_repo_names),
         "org_members": org_member_count,
         "org_member_logins": members_list,
         "outside_collaborator_logins": outside_list,
